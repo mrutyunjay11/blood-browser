@@ -78,3 +78,50 @@ test "SSA verifier rejects unguarded exits and non-dominating state values" {
     } catch { Throw { .. } => false }
     assert ok
 }
+
+// Different failure sites, not just different trip counts. The helper
+// requires a miss at a PC executed successfully on an earlier iteration.
+test "SSA midpoint signed arithmetic" {
+    opt_pair("()=>{let x=-2147483640;for(let i=0;i<16;i++)x--;return x}",true)?
+    opt_pair("()=>{let x=1000000000;for(let i=0;i<10;i++)x+=200000000;return x}",true)?
+    opt_pair("()=>{let x=-1000000000;for(let i=0;i<10;i++)x-=200000000;return x}",true)?
+    opt_pair("()=>{let x=1;for(let i=0;i<21;i++)x*=3;return x}",true)?
+    opt_pair("()=>{let x=-1;for(let i=0;i<18;i++)x*=4;return x}",true)?
+    opt_pair("()=>{let x=1;for(let i=-5;i<=0;i++)x=i * -2;return 1/x}",true)?
+    opt_pair("()=>{let n=2147483643,t=0;for(let i=0;i<12;i++){let k=n++;t+=k&3}return t+n}",true)?
+    opt_pair("()=>{let n=-2147483644,t=0;for(let i=0;i<12;i++){let k=n--;t+=k&7}return t+n}",true)?
+}
+
+test "SSA midpoint numeric to nonnumeric" {
+    opt_pair("()=>{let x=0;for(let i=0;i<12;i++)x+=i===8?0.25:i;return x}",true)?
+    opt_pair("()=>{let x=1;for(let i=0;i<12;i++)x*=i===4?1.5:2;return x}",true)?
+    opt_pair("()=>{let x=50;for(let i=0;i<12;i++)x-=i===4?'7':1;return x}",true)?
+    opt_pair("()=>{let x=0;for(let i=0;i<12;i++)x+=i===4?'a':1;return x}",true)?
+    opt_pair("()=>{let x=1;for(let i=0;i<12;i++)x|=i===4?true:i;return x}",true)?
+    opt_pair("()=>{let x=127;for(let i=0;i<12;i++)x&=i===4?null:7;return x}",true)?
+    opt_pair("()=>{let x=31;for(let i=0;i<12;i++)x^=i===4?undefined:i;return x}",true)?
+    opt_pair("()=>{let t=0;for(let i=0;i<12;i++){let x=i===4?'5':i;if(x<8)t++}return t}",true)?
+    opt_pair("()=>{let t=0;for(let i=0;i<12;i++){let x=i===4?false:i;if(x===4)t++}return t}",true)?
+    opt_pair("()=>{let t=0;for(let i=0;i<12;i++){let x=i===4?0.1:i;t+=x>=3?1:2}return t}",true)?
+}
+
+test "SSA midpoint object and element changes" {
+    opt_pair("()=>{let x={v:2},t=0;for(let i=0;i<9;i++){if(i===4)x.z=1;t+=x.v}return t}",true)?
+    opt_pair("()=>{let x={v:0};for(let i=0;i<9;i++){if(i===4)x={a:1,v:7};x.v=i}return x.v}",true)?
+    opt_pair("()=>{let a={v:2},b={z:0,v:5},t=0;for(let i=0;i<9;i++){let p=i===4?b:a;t+=p.v}return t}",true)?
+    opt_pair("()=>{let a=[1,2,3,4],t=0;for(let i=0;i<6;i++)t+=a[i]||0;return t}",true)?
+    opt_pair("()=>{let a=[1,2,3,4],t=0;for(let i=3;i>=-2;i--)t+=a[i]||0;return t}",true)?
+    opt_pair("()=>{let a=[1,2,,4],t=0;for(let i=0;i<4;i++)t+=a[i]||8;return t}",true)?
+    opt_pair("()=>{let a=[1,2,3],t=0;for(let i=0;i<6;i++){let k=i===4?'1':0;t+=a[k]}return t}",true)?
+    opt_pair("()=>{let a=[1,2,3];for(let i=0;i<6;i++)a[i]=i+5;return a.length+a[5]}",true)?
+    opt_pair("()=>{let a=[1,2,3,4];for(let i=0;i<4;i++){if(i===2)a.length=2;a[i]=i+1}return a[3]}",true)?
+    opt_pair("()=>{let a=[1,2,3],t=0;for(let i=0;i<6;i++){if(i===3)a='abc';t+=a.length}return t}",true)?
+    opt_pair("()=>{let a=[1,2,3],t=0;for(let i=0;i<6;i++){if(i===3)a={0:7};t+=a[0]}return t}",true)?
+}
+
+test "SSA midpoint getter, disappearing element and callee replacement" {
+    opt_pair("()=>{let p={},o=Object.create(p),t=0;for(let i=0;i<8;i++){if(i===4)Object.defineProperty(p,'x',{get(){return 9}});t+=o.x||1}return t}")?
+    opt_pair("()=>{let a=[2,4,6],t=0;for(let i=0;i<8;i++){if(i===4)Reflect.deleteProperty(a,1);t+=a[1]||3}return t}",true)?
+    opt_pair("(()=>{function f(i){return i+1}function g(i){return i*2}return ()=>{let t=0;for(let i=0;i<10;i++){let h=i===4?g:f;t+=h(i)}return t}})()",true,true)?
+    opt_pair("(()=>{function f(x){return x*2}return ()=>{let s=0;for(let i=0;i<8;i++)s+=f(i===5?0.5:i);return s}})()",true,true)?
+}

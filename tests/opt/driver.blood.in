@@ -1,0 +1,43 @@
+namespace optbench
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } { opt_bench()? }
+}
+
+priv fn opt_bench() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let source = std.sys.Fs.read_text(args[0])?
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns()+120000000000)
+    try {
+        let f = rt.eval_script(source,"kernel")?
+        let _ = rt.push(f)
+        for _ in 0..2 { let _ = rt.call_open(f,js.UNDEFINED,[])? }
+        let expected = rt.call_open(f,js.UNDEFINED,[])?
+        let _ = rt.push(expected)
+        let t = js.OptTrace {}
+        let counted = js.opt_trace(mut rt,f,mut t)?
+        if !rt.same_value(counted,expected) { return 2 }
+        let index = rt.heap[f.ix()+2].to_u32()
+        let metrics = js.opt_metrics(rt,t)
+        let stats = ""
+        for _ in 0..3 {
+            let g = js.opt_build(rt,index,t.feedback)
+            if !js.opt_verify(g) { return 3 }
+            js.opt_optimize(mut g)
+            if !js.opt_verify(g) { return 4 }
+            let r = js.opt_invoke(mut rt,f,g,mut t.feedback)?
+            if !rt.same_value(r.result,expected) {
+                std.sys.Stdio.eprintln("mismatch: ${rt.to_text(expected)?} vs ${rt.to_text(r.result)?}")
+                return 5
+            }
+            stats.push(" ${r.checks}/${r.generic}/${r.entered}/${r.resume}")
+        }
+        std.sys.Stdio.write_out("${rt.to_text(expected)?} $metrics$stats\n")?
+        0
+    } catch {
+        js.Throw { v } => { std.sys.Stdio.eprintln(rt.format_uncaught(v)); 6 }
+        _ => ?
+    }
+}
