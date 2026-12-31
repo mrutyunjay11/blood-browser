@@ -1,0 +1,274 @@
+namespace js
+
+priv fn opt_root(link: [u32], v: u32) -> u32 {
+    let i = v
+    while i != NIL && link[i] != NIL { i = link[i] }
+    i
+}
+
+priv fn opt_rewrite(mut g: OptGraph, link: [u32]) {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        g.nodes[i].x = opt_root(link,n.x)
+        g.nodes[i].y = opt_root(link,n.y)
+        g.nodes[i].z = opt_root(link,n.z)
+        if link[i] != NIL { g.nodes[i].dead = true }
+    }
+    for i in 0..g.states.len() {
+        for j in 0..g.states[i].regs.len() {
+            g.states[i].regs[j] = opt_root(link,g.states[i].regs[j])
+        }
+    }
+    for i in 0..g.blocks.len() {
+        for j in 0..g.blocks[i].out.len() {
+            g.blocks[i].out[j] = opt_root(link,g.blocks[i].out[j])
+        }
+    }
+}
+
+/// Ignore self edges: an unchanged register in a loop often has a phi
+/// with inputs (initial, itself), not (initial, initial).
+priv fn opt_phis(mut g: OptGraph) {
+    let link = Vec.filled(g.nodes.len(),NIL)
+    loop {
+        let changed = false
+        for b in g.order {
+            for id in g.blocks[b].code {
+                let n = g.nodes[id]
+                if n.dead || link[id] != NIL || !(n.op is .Phi) { continue }
+                let one = NIL
+                for p in g.blocks[b].pred {
+                    if g.blocks[p].rank == NIL { continue }
+                    let v = opt_root(link,g.blocks[p].out[n.imm])
+                    if v == id { continue }
+                    if one != NIL && one != v { one = NIL; break }
+                    one = v
+                }
+                if one != NIL && opt_dom(g,g.nodes[one].block,b) && g.nodes[one].block != b {
+                    link[id] = one
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    opt_rewrite(mut g,link)
+}
+
+priv fn opt_literal(n: OptNode, v: Value) -> OptNode {
+    let c = OptNode { op:.Constant, block:n.block, rep:n.rep, bits:v.bits, present:!v.is_empty() }
+    if v.is_int() { c.lo = v.as_int().to_i64(); c.hi = c.lo }
+    c
+}
+
+priv fn opt_fold(n: OptNode, a: OptNode, b: OptNode) -> OptNode {
+    let x = Value { bits:a.bits }
+    if a.op is .Constant {
+        if n.op is .Int && x.is_int() { return opt_literal(n,x) }
+        if n.op is .Number && x.is_number() { return opt_literal(n,Value.double(x.as_num())) }
+        if n.op is .Box { return opt_literal(n,if a.rep is .F64 { Value.num(x.as_num()) } else { x }) }
+        if (n.op is .Checked | .Arithmetic | .Compare) && b.op is .Constant {
+            let v = opt_number(n.imm,x,Value { bits:b.bits },a.rep is .F64)
+            if !v.is_empty() { return opt_literal(n,v) }
+        }
+    }
+    let out = n
+    if n.op is .Checked {
+        let low = a.lo + b.lo
+        let high = a.hi + b.hi
+        if n.imm == 1 { low = a.lo-b.hi; high = a.hi-b.lo }
+        if n.imm == 2 {
+            if (a.lo <= 0 && a.hi >= 0 && b.lo < 0) || (b.lo <= 0 && b.hi >= 0 && a.lo < 0) { return n }
+            low = std.num.min(std.num.min(a.lo*b.lo,a.lo*b.hi),std.num.min(a.hi*b.lo,a.hi*b.hi))
+            high = std.num.max(std.num.max(a.lo*b.lo,a.lo*b.hi),std.num.max(a.hi*b.lo,a.hi*b.hi))
+        }
+        if low >= -2147483648 && high <= 2147483647 {
+            out.op = .Arithmetic
+            out.state = NIL
+            out.lo = low
+            out.hi = high
+        }
+    } else if n.op is .Arithmetic && n.imm == 9 && b.lo >= 0 {
+        out.lo = 0
+        out.hi = b.hi
+    }
+    out
+}
+
+/// Bit 0 kills shape facts; bit 1 kills slot contents. Only existing
+/// writable slots/dense non-holes get specialized stores. Additions go
+/// through the generic barrier. Even dissimilar SSA names can alias.
+priv fn opt_kill(n: OptNode) -> u32 {
+    if opt_barrier(n.op) { 3 }
+    else if n.op is .WriteSlot | .WriteElement { 2 }
+    else { 0 }
+}
+
+priv fn opt_join_kill(g: OptGraph, b: u32) -> u32 {
+    if g.blocks[b].pred.len() < 2 { return 0 }
+    let seen = Vec.filled(g.blocks.len(),false)
+    let work = g.blocks[b].pred.clone()
+    let kill = 0u32
+    while !work.is_empty() {
+        let p = work.pop() ?? NIL
+        if seen[p] || p == g.blocks[b].dom || g.blocks[p].rank == NIL { continue }
+        seen[p] = true
+        for id in g.blocks[p].code { kill |= opt_kill(g.nodes[id]) }
+        if kill == 3 { break }
+        for prev in g.blocks[p].pred { work.push(prev) }
+    }
+    kill
+}
+
+/// Walk the dominator chain backwards. Join summaries include stores
+/// on paths that aren't themselves dominators (including the backedge).
+priv fn opt_prior(g: OptGraph, joins: [u32], link: [u32], b: u32, at: u64, n: OptNode) -> u32 {
+    let block = b
+    let j = at
+    let kill = 0u32
+    let mask = if n.op is .Slot | .Holder | .Scope | .Element | .Input { 3u32 }
+        else if n.op is .Shape | .Epoch | .Dense | .Length | .Capacity { 1u32 } else { 0u32 }
+    for _ in 0..128 {
+        if j == 0 {
+            if block == 0 { break }
+            kill |= joins[block]
+            block = g.blocks[block].dom
+            j = g.blocks[block].code.len()
+            continue
+        }
+        j -= 1
+        let id = g.blocks[block].code[j]
+        let prev = g.nodes[id]
+        if prev.dead || link[id] != NIL { continue }
+        if kill & mask != 0 { break }
+        if prev.x == n.x {
+            if n.op is .Slot && prev.op is .WriteSlot && prev.imm == n.imm { return prev.y }
+            if n.op is .Element && prev.op is .WriteElement && prev.y == n.y { return prev.z }
+            if n.op == prev.op && n.imm == prev.imm && n.shape == prev.shape && n.bits == prev.bits &&
+                n.callee == prev.callee && n.rep == prev.rep && (n.y == prev.y || n.op is .Int | .Number) { return id }
+        }
+        if n.op is .Bounds && prev.op is .Bounds && prev.y == n.y &&
+            g.nodes[n.x].lo >= 0 && g.nodes[n.x].hi <= g.nodes[prev.x].lo { return n.x }
+        kill |= opt_kill(prev)
+    }
+    NIL
+}
+
+priv fn opt_simplify(mut g: OptGraph) {
+    let link = Vec.filled(g.nodes.len(),NIL)
+    let joins = Vec.filled(g.blocks.len(),0u32)
+    for b in g.order { joins[b] = opt_join_kill(g,b) }
+    for i in 0..g.order.len() {
+        let b = g.order[i]
+        for j in 0..g.blocks[b].code.len() {
+            let id = g.blocks[b].code[j]
+            let n = g.nodes[id]
+            if n.dead { continue }
+            n.x = opt_root(link,n.x)
+            n.y = opt_root(link,n.y)
+            n.z = opt_root(link,n.z)
+            if n.x != NIL {
+                let a = g.nodes[n.x]
+                let rhs = if n.y == NIL { a } else { g.nodes[n.y] }
+                n = opt_fold(n,a,rhs)
+                if n.op is .Present && a.present { link[id] = n.x }
+                if n.op is .Bounds && a.lo >= 0 && a.hi < rhs.lo { link[id] = n.x }
+                if (n.op is .Int | .Number) && a.op is .Box && n.rep == g.nodes[a.x].rep { link[id] = a.x }
+            }
+            g.nodes[id] = n
+            if link[id] != NIL || !(n.op is .Int | .Number | .Shape | .Callee | .Dense | .Present |
+                .Epoch | .Bounds | .Slot | .Holder | .Length | .Capacity | .Element | .Scope | .Input | .Constant) { continue }
+            link[id] = opt_prior(g,joins,link,b,j,n)
+        }
+    }
+    opt_rewrite(mut g,link)
+}
+
+priv fn opt_dead(mut g: OptGraph) {
+    let work: Vec<u32> = []
+    let live = Vec.filled(g.nodes.len(),false)
+    for b in g.order {
+        for id in g.blocks[b].code {
+            let n = g.nodes[id]
+            if !n.dead && (n.rep is .Effect || opt_guard(n.op)) { work.push(id) }
+        }
+        // Poll exits publish the whole post-branch window before GC.
+        if g.blocks[b].taken != NIL {
+            for v in g.blocks[b].out { work.push(v) }
+        }
+    }
+    while !work.is_empty() {
+        let id = work.pop() ?? NIL
+        if live[id] { continue }
+        live[id] = true
+        let n = g.nodes[id]
+        for v in [n.x,n.y,n.z] { if v != NIL { work.push(v) } }
+        if n.op is .Phi {
+            for p in g.blocks[n.block].pred { if g.blocks[p].rank != NIL { work.push(g.blocks[p].out[n.imm]) } }
+        }
+        let s = n.state
+        while s != NIL {
+            for v in g.states[s].regs { work.push(v) }
+            s = g.states[s].parent
+        }
+    }
+    for i in 0..live.len() { g.nodes[i].dead = !live[i] }
+}
+
+/// Only move out of single-entry natural loops with a unique, unconditional
+/// preheader. Exiting a speculative check here must restart at the header,
+/// not jump forward past any observable effects of the first iteration.
+priv fn opt_hoist(mut g: OptGraph) {
+    for h in 1..g.blocks.len() {
+        if g.blocks[h].rank == NIL || g.blocks[h].pred.len() != 2 { continue }
+        let head = h.to_u32()
+        let p = g.blocks[h].pred[0]
+        let end = g.blocks[h].pred[1]
+        if p >= head || end < head || g.blocks[p].rank == NIL || g.blocks[end].rank == NIL ||
+            g.blocks[p].taken != NIL || g.blocks[p].next != head || !opt_dom(g,head,end) { continue }
+        let kills = 0u32
+        let valid = true
+        for b in head..end+1 {
+            if g.blocks[b].rank == NIL { continue }
+            for pred in g.blocks[b].pred {
+                if (pred < head || pred > end) && !(b == head && pred == p) && g.blocks[pred].rank != NIL { valid = false }
+            }
+            for id in g.blocks[b].code { kills |= opt_kill(g.nodes[id]) }
+        }
+        if !valid || kills == 3 { continue }
+        let pc = g.blocks[h].pc
+        let func = g.func
+        let incoming = g.blocks[p].out.clone()
+        let s = opt_save(mut g,func,pc,incoming)
+        for b in head..end+1 {
+            if g.blocks[b].rank == NIL || !opt_dom(g,b,end) { continue }
+            let keep: Vec<u32> = []
+            for j in 0..g.blocks[b].code.len() {
+                let id = g.blocks[b].code[j]
+                let n = g.nodes[id]
+                let movable = !n.dead && ((n.op is .Constant | .Int | .Number | .Shape | .Dense |
+                    .Length | .Capacity | .Present | .Bounds | .Callee) ||
+                    (kills == 0 && n.op is .Slot | .Scope | .Element))
+                // Inline snapshots and calls stay together.
+                if n.state != NIL && g.states[n.state].parent != NIL { movable = false }
+                for v in [n.x,n.y,n.z] {
+                    if v != NIL && !opt_dom(g,g.nodes[v].block,p) { movable = false }
+                }
+                if !movable { keep.push(id); continue }
+                if n.state != NIL { g.nodes[id].state = s }
+                g.nodes[id].block = p
+                g.blocks[p].code.push(id)
+            }
+            g.blocks[b].code = move keep
+        }
+    }
+}
+
+pub fn opt_optimize(mut g: OptGraph) {
+    opt_phis(mut g)
+    opt_simplify(mut g)
+    opt_phis(mut g)
+    opt_hoist(mut g)
+    opt_simplify(mut g)
+    opt_dead(mut g)
+}
