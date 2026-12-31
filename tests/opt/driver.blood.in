@@ -21,7 +21,11 @@ priv fn opt_bench() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails
         if !rt.same_value(counted,expected) { return 2 }
         let index = rt.heap[f.ix()+2].to_u32()
         let metrics = js.opt_metrics(rt,t)
-        let stats = ""
+        if js.opt_sample(rt,mut t) {
+            let osr = js.opt_trace(mut rt,f,mut t)?
+            if t.starts == 0 || !rt.same_value(osr,expected) { return 7 }
+        }
+        let stats = " ${t.starts}/${t.checked}"
         for _ in 0..3 {
             let g = js.opt_build(rt,index,t.feedback)
             if !js.opt_verify(g) { return 3 }

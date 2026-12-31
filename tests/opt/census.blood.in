@@ -7,6 +7,11 @@ pub struct OptTrace {
     baseline: Vec<u64> = []
     hot: u32 = NIL
     func: u32 = NIL
+    pub sample: bool = false
+    pub osr_feedback: OptFeedback = OptFeedback {}
+    pub starts: u32 = 0
+    pub checked: u64 = 0
+    pub plan: OptGraph = OptGraph { func:NIL, regs:0 }
     pub feedback: OptFeedback = OptFeedback {}
 }
 
@@ -106,13 +111,13 @@ pub fn opt_metrics(rt: Runtime, t: OptTrace) -> str {
     opt_optimize(mut g)
     if !opt_verify(g) { return "invalid-opt" }
     let base = 0u64
+    for pc in start..t.hot+1 { base += t.baseline[pc] }
     let before = 0u64
     let after = 0u64
     let slow = 0u64
     for b in g.order {
         let at = g.blocks[b].pc
-        if b == 0 || at < start || at > t.hot { continue }
-        base += t.baseline[at]
+        if b == 0 || g.blocks[b].bridge || at < start || at > t.hot { continue }
         before += t.hits[at]*g.blocks[b].before.to_u64()
         for id in g.blocks[b].code {
             if g.nodes[id].dead { continue }
@@ -121,4 +126,26 @@ pub fn opt_metrics(rt: Runtime, t: OptTrace) -> str {
         }
     }
     "${t.hits[t.hot]} $base $before $after $slow"
+}
+
+/// Re-enter at a frequently executed guard in the hottest loop on a
+/// separate invocation. This exercises the nested function itself even
+/// when the kernel entry is just a wrapper around a script call.
+pub fn opt_sample(rt: Runtime, mut t: OptTrace) -> bool {
+    if t.hot == NIL { return false }
+    let start = decode_base(rt,t.hot).b
+    let raw = opt_build(rt,t.func,t.feedback)
+    let pc = NIL
+    for b in raw.order {
+        let at = raw.blocks[b].pc
+        if at < start || at > t.hot || raw.blocks[b].before == 0 { continue }
+        if pc == NIL || t.hits[at] > t.hits[pc] { pc = at }
+    }
+    if pc == NIL { return false }
+    let plan = opt_build(rt,t.func,t.feedback,pc)
+    opt_optimize(mut plan)
+    assert opt_verify(plan)
+    t.plan = move plan
+    t.sample = true
+    true
 }

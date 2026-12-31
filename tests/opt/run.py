@@ -19,7 +19,18 @@ def build(binary):
     body = body.replace('dispatch(mut rt:', 'opt_count_body(mut t: OptTrace, mut rt:')
     body = body.replace('try dispatch(mut rt,', 'try opt_count_body(mut t, mut rt,')
     assert body.count('let ins = rt.code[pc]') == 1
-    body = body.replace('let ins = rt.code[pc]', 'opt_probe(mut t,rt,frame,pc)\n        let ins = rt.code[pc]')
+    body = body.replace('let ins = rt.code[pc]', """if !t.sample { opt_probe(mut t,rt,frame,pc) }
+        else if t.starts < 16 && frame.func == t.plan.func && pc == t.plan.blocks[0].pc {
+            rt.frames[fi].pc = pc
+            let r = opt_run(mut rt,t.plan,mut t.osr_feedback,true)?
+            t.starts += 1
+            t.checked += r.checks
+            fi = rt.frames.len()-1
+            frame = rt.frames[fi]
+            base = frame.base
+            pc = frame.pc
+        }
+        let ins = rt.code[pc]""")
     census = ENGINE / 'opt_trace_gen.blood'
     project = ROOT / 'pkg/opt_test_gen'
     driver = project / 'main.blood'
@@ -49,7 +60,7 @@ def main():
         build(args.binary)
     source = (BENCH / 'tiergap/kernels.js').read_text()
     failures = []
-    print('kernel result turns baseline before after slow 3x(checks/generic/inlined/resume)')
+    print('kernel result turns baseline before after slow OSR/checks 3x(checks/generic/inlined/resume)')
     with tempfile.TemporaryDirectory() as tmp:
         for name in re.findall(r'^F\.(\w+) = ',source,re.M):
             if name.startswith('react_'):
