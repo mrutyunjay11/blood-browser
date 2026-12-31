@@ -1,0 +1,98 @@
+namespace js
+
+priv fn opt_types(g: OptGraph, n: OptNode) -> bool {
+    let a = if n.x == NIL { OptRep.Effect } else { g.nodes[n.x].rep }
+    let b = if n.y == NIL { OptRep.Effect } else { g.nodes[n.y].rep }
+    let c = if n.z == NIL { OptRep.Effect } else { g.nodes[n.z].rep }
+    let r = n.rep
+    match n.op {
+        .Input | .Phi => n.imm < g.regs && r is .Tagged
+        .Argument => r is .Tagged
+        .Constant => r is .Tagged || (r is .I32 && (Value { bits:n.bits }).is_int()) ||
+            (r is .Bool && (Value { bits:n.bits }).is_bool()) || (r is .F64 && (Value { bits:n.bits }).is_number())
+        .Box => !(a is .Effect) && r is .Tagged
+        .Unbox => a is .Tagged && (r is .I32 | .F64)
+        .Int => a is .Tagged && r is .I32
+        .Number => a is .Tagged && r is .F64
+        .Shape | .Dense | .Callee => a is .Tagged && r is .Ref
+        .Epoch | .Room | .Generic | .Call | .Enter => r is .Effect
+        .Present => a is .Tagged && r is .Tagged
+        .Bounds => a is .I32 && b is .I32 && r is .I32
+        .Checked => a is .I32 && b is .I32 && r is .I32 && n.imm <= 2
+        .Arithmetic => a == b && r == a && ((a is .I32 && (n.imm <= 2 || n.imm >= 6 && n.imm <= 11 && n.imm != 8)) ||
+            (a is .F64 && n.imm <= 3))
+        .Compare => a == b && (a is .I32 | .F64) && r is .Bool && n.imm >= 12 && n.imm <= 19
+        .Capacity => a is .Ref && r is .I32
+        .Length | .Slot | .Holder => a is .Ref && r is .Tagged
+        .Scope => a is .Tagged && r is .Tagged
+        .Element => a is .Ref && b is .I32 && r is .Tagged
+        .WriteElement => a is .Ref && b is .I32 && c is .Tagged && r is .Effect
+        .WriteSlot => a is .Ref && b is .Tagged && r is .Effect
+        .Branch => (a is .Tagged | .Bool || n.imm == JMP) && r is .Effect
+        .Return => a is .Tagged && r is .Effect
+    }
+}
+
+priv fn opt_available(g: OptGraph, pos: [u32], id: u32, b: u32, at: u32) -> bool {
+    if id >= g.nodes.len() || g.nodes[id].dead || pos[id] == NIL || g.nodes[id].rep is .Effect { return false }
+    let owner = g.nodes[id].block
+    if owner == b { pos[id] < at } else { opt_dom(g,owner,b) }
+}
+
+/// Validate schedules and recompute dominance from edges (not node IDs:
+/// a hoisted definition can have a larger id than its users).
+pub fn opt_verify(g: OptGraph) -> bool {
+    if g.blocks.is_empty() || g.order.is_empty() || g.order[0] != 0 { return false }
+    let copy = OptGraph { func:g.func, regs:g.regs }
+    for block in g.blocks { copy.blocks.push(OptBlock { pc:block.pc, next:block.next, taken:block.taken }) }
+    for i in 0..g.blocks.len() {
+        let b = i.to_u32()
+        for to in [g.blocks[b].next,g.blocks[b].taken] {
+            if to == NIL { continue }
+            if to >= g.blocks.len() { return false }
+            if !copy.blocks[to].pred.contains(b) { copy.blocks[to].pred.push(b) }
+        }
+    }
+    opt_order(mut copy)
+    if copy.order.len() != g.order.len() { return false }
+    let pos = Vec.filled(g.nodes.len(),NIL)
+    for i in 0..g.order.len() {
+        let b = g.order[i]
+        if copy.order[i] != b || g.blocks[b].dom != copy.blocks[b].dom || g.blocks[b].rank != i ||
+            g.blocks[b].out.len() != g.regs || copy.blocks[b].pred.len() != g.blocks[b].pred.len() { return false }
+        for p in copy.blocks[b].pred { if !g.blocks[b].pred.contains(p) { return false } }
+        for j in 0..g.blocks[b].code.len() {
+            let id = g.blocks[b].code[j]
+            if id >= g.nodes.len() || pos[id] != NIL || g.nodes[id].block != b { return false }
+            pos[id] = j.to_u32()
+        }
+    }
+    for b in g.order {
+        for id in g.blocks[b].code {
+            let n = g.nodes[id]
+            if n.dead { continue }
+            for v in [n.x,n.y,n.z] { if v != NIL && !opt_available(g,pos,v,b,pos[id]) { return false } }
+            if !opt_types(g,n) { return false }
+            if n.op is .Phi {
+                for p in g.blocks[b].pred {
+                    if g.blocks[p].rank == NIL { continue }
+                    let v = g.blocks[p].out[n.imm]
+                    if !opt_available(g,pos,v,p,NIL) || g.nodes[v].rep != n.rep { return false }
+                }
+            }
+            if (opt_guard(n.op) || opt_barrier(n.op)) && n.state == NIL { return false }
+            let s = n.state
+            while s != NIL {
+                if s >= g.states.len() || g.states[s].pc == NIL || g.states[s].func == NIL { return false }
+                let up = g.states[s].parent
+                if if up == NIL { g.states[s].func != g.func || g.states[s].regs.len() != g.regs }
+                    else { up >= s || g.states[s].regs.len() < 5 } { return false }
+                for v in g.states[s].regs {
+                    if !opt_available(g,pos,v,b,pos[id]) || !(g.nodes[v].rep is .Tagged) { return false }
+                }
+                s = up
+            }
+        }
+    }
+    true
+}

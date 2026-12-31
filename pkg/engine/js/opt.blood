@@ -1,0 +1,194 @@
+/// Pure indexed SSA. A block per bytecode boundary permits precise exits.
+/// No native pointers, worker ports or executable memory.
+namespace js
+
+@derive(Copy, Eq, Show)
+pub enum OptRep { Tagged, I32, F64, Bool, Ref, Effect }
+@derive(Copy, Eq, Show)
+pub enum OptOp {
+    Input, Phi, Constant, Argument, Box, Unbox,
+    Int, Number, Shape, Callee, Dense, Bounds, Present, Epoch, Room,
+    Checked, Arithmetic, Compare, Length, Capacity, Element, WriteElement,
+    Slot, WriteSlot, Holder, Scope, Call, Generic, Branch, Return, Enter
+}
+
+@derive(Copy)
+pub struct OptNode {
+    pub op: OptOp
+    pub rep: OptRep = .Tagged
+    pub x: u32 = NIL, pub y: u32 = NIL, pub z: u32 = NIL
+    pub imm: u32 = 0
+    pub bits: u64 = 0
+    pub state: u32 = NIL
+    pub block: u32 = NIL
+    pub lo: i64 = -2147483648
+    pub hi: i64 = 2147483647
+    pub shape: u32 = NIL
+    pub callee: u64 = 0
+    pub present: bool = false
+    pub dead: bool = false
+}
+
+/// Registers name tagged SSA definitions, not machine locations. Parent
+/// snapshots are suspended after call setup, before receiving a result.
+pub struct OptState {
+    pub func: u32
+    pub pc: u32
+    pub regs: Vec<u32>
+    pub parent: u32 = NIL
+    pub args: u32 = 0
+    pub argc: u32 = 0
+    pub dst: u32 = 0
+}
+
+pub struct OptBlock {
+    pub pc: u32
+    pub pred: Vec<u32> = []
+    pub next: u32 = NIL
+    pub taken: u32 = NIL
+    pub code: Vec<u32> = []
+    /// Incoming value for Phi(r) along edge p -> b is blocks[p].out[r].
+    pub out: Vec<u32> = []
+    pub dom: u32 = NIL
+    pub rank: u32 = NIL
+    pub before: u32 = 0
+}
+
+pub struct OptGraph {
+    pub func: u32
+    pub regs: u32
+    pub blocks: Vec<OptBlock> = []
+    pub nodes: Vec<OptNode> = []
+    pub states: Vec<OptState> = []
+    pub order: Vec<u32> = []
+    pub inlined: u32 = 0
+}
+
+@derive(Copy)
+pub struct OptObservation {
+    pub func: u32
+    pub pc: u32
+    /// 0: speculate int, 1: widen, 2: use bytecode semantics.
+    pub mode: u8 = 0
+    pub left: u64 = 0, pub right: u64 = 0
+    pub target: u64 = 0
+    pub failures: u32 = 0
+}
+
+pub struct OptFeedback { pub sites: Vec<OptObservation> = [] }
+
+priv fn opt_observe(f: OptFeedback, func: u32, pc: u32) -> OptObservation {
+    for s in f.sites { if s.func == func && s.pc == pc { return s } }
+    OptObservation { func, pc }
+}
+
+priv fn opt_record(mut f: OptFeedback, s: OptObservation) {
+    for i in 0..f.sites.len() {
+        if f.sites[i].func == s.func && f.sites[i].pc == s.pc { f.sites[i] = s; return }
+    }
+    f.sites.push(s)
+}
+
+pub fn opt_failed(mut f: OptFeedback, func: u32, pc: u32, op: OptOp, x: Value, y: Value) {
+    let s = opt_observe(f,func,pc)
+    s.left = x.bits
+    s.right = y.bits
+    s.failures += 1
+    s.mode = if s.mode == 0 && (op is .Checked || (op is .Int && x.is_number())) { 1 } else { 2 }
+    opt_record(mut f,s)
+}
+
+priv fn opt_guard(op: OptOp) -> bool {
+    op is .Int | .Number | .Shape | .Callee | .Dense | .Bounds | .Present | .Epoch | .Room | .Checked
+}
+
+priv fn opt_barrier(op: OptOp) -> bool { op is .Generic | .Call }
+
+priv fn opt_emit(mut g: OptGraph, b: u32, node: OptNode) -> u32 {
+    let n = node
+    let id = g.nodes.len().to_u32()
+    n.block = b
+    g.nodes.push(n)
+    g.blocks[b].code.push(id)
+    id
+}
+
+priv fn opt_save(mut g: OptGraph, func: u32, pc: u32, regs: Vec<u32>, parent: u32 = NIL) -> u32 {
+    let id = g.states.len().to_u32()
+    g.states.push(OptState { func, pc, regs: regs.clone(), parent })
+    id
+}
+
+priv fn opt_dom(g: OptGraph, a: u32, start: u32) -> bool {
+    let b = start
+    while b != NIL && g.blocks[b].rank > g.blocks[a].rank { b = g.blocks[b].dom }
+    a == b
+}
+
+priv fn opt_meet(g: OptGraph, left: u32, right: u32) -> u32 {
+    let a = left
+    let b = right
+    while a != b {
+        if g.blocks[a].rank > g.blocks[b].rank { a = g.blocks[a].dom }
+        else { b = g.blocks[b].dom }
+    }
+    a
+}
+
+/// Reverse postorder and iterated immediate dominators, including loops
+/// with more than one latch. Do not recurse on untrusted function size.
+priv fn opt_order(mut g: OptGraph) {
+    let work: Vec<u32> = [0]
+    let post: Vec<u32> = []
+    while !work.is_empty() {
+        let b = work.pop() ?? NIL
+        if b & 0x8000_0000 != 0 { post.push(b & 0x7fff_ffff); continue }
+        if g.blocks[b].rank != NIL { continue }
+        g.blocks[b].rank = 0
+        work.push(b | 0x8000_0000)
+        let x = g.blocks[b].taken
+        let y = g.blocks[b].next
+        if x != NIL { work.push(x) }
+        if y != NIL { work.push(y) }
+    }
+    while !post.is_empty() {
+        let b = post.pop() ?? NIL
+        g.blocks[b].rank = g.order.len().to_u32()
+        g.order.push(b)
+    }
+    g.blocks[0].dom = 0
+    loop {
+        let changed = false
+        for b in g.order {
+            if b == 0 { continue }
+            let d = NIL
+            for p in g.blocks[b].pred {
+                if g.blocks[p].dom != NIL { d = if d == NIL { p } else { opt_meet(g,d,p) } }
+            }
+            if d != g.blocks[b].dom { g.blocks[b].dom = d; changed = true }
+        }
+        if !changed { break }
+    }
+}
+
+pub fn opt_print(g: OptGraph) -> str {
+    let s = ""
+    for b in g.order {
+        s.push("B$b pc=${g.blocks[b].pc} idom=${g.blocks[b].dom}\n")
+        for i in g.blocks[b].code {
+            let n = g.nodes[i]
+            if n.dead { continue }
+            s.push("  v$i = ${n.op}:${n.rep} ${n.x} ${n.y} ${n.z} #${n.imm} bits=${n.bits}")
+            if n.op is .Phi { for p in g.blocks[b].pred { if g.blocks[p].rank != NIL { s.push(" B$p:v${g.blocks[p].out[n.imm]}") } } }
+            if n.state != NIL { s.push(" @${n.state}") }
+            s.push("\n")
+        }
+        s.push("  -> ${g.blocks[b].next} / ${g.blocks[b].taken}\n")
+    }
+    for i in 0..g.states.len() {
+        s.push("@$i f${g.states[i].func}:${g.states[i].pc} parent=${g.states[i].parent}")
+        for r in g.states[i].regs { s.push(" v$r") }
+        s.push("\n")
+    }
+    move s
+}
