@@ -23,7 +23,7 @@ priv fn opt_types(g: OptGraph, n: OptNode) -> bool {
             (a is .F64 && n.imm <= 3))
         .Compare => a == b && (a is .I32 | .F64) && r is .Bool && n.imm >= 12 && n.imm <= 19
         .Capacity => a is .Ref && r is .I32
-        .Length | .Slot | .Holder => a is .Ref && r is .Tagged
+        .Environment | .Length | .Slot | .Holder => a is .Ref && r is .Tagged
         .Scope => a is .Tagged && r is .Tagged
         .Element => a is .Ref && b is .I32 && r is .Tagged
         .WriteElement => a is .Ref && b is .I32 && c is .Tagged && r is .Effect

@@ -6,7 +6,7 @@ namespace js
 pub enum OptRep { Tagged, I32, F64, Bool, Ref, Effect }
 @derive(Copy, Eq, Show)
 pub enum OptOp {
-    Input, Phi, Constant, Argument, Box, Unbox,
+    Input, Phi, Constant, Argument, Environment, Box, Unbox,
     Int, Number, Shape, Callee, Dense, Bounds, Present, Epoch, Room,
     Checked, Arithmetic, Compare, Length, Capacity, Element, WriteElement,
     Slot, WriteSlot, Holder, Scope, Call, Generic, Branch, Return, Enter
@@ -72,6 +72,7 @@ pub struct OptObservation {
     pub mode: u8 = 0
     pub left: u64 = 0, pub right: u64 = 0
     pub target: u64 = 0
+    pub number: u32 = NIL
     pub failures: u32 = 0
 }
 

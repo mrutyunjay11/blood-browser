@@ -1,0 +1,108 @@
+namespace js
+
+/// Bound the expansion, not the source form. Accept only instructions
+/// with a lowering that has no visible effects before a side exit.
+priv fn opt_small(rt: Runtime, number: u32, feedback: OptFeedback) -> bool {
+    let f = rt.funcs[number]
+    if f.start == NIL || f.generator || f.async_fn || f.regs > 64 ||
+        !(f.kind is .Normal | .Method | .Arrow) || f.index == 0 { return false }
+    let pc = f.start
+    for _ in 0..16 {
+        if pc >= f.end { return false }
+        let d = decode_base(rt,pc)
+        let op = d.op
+        if op == RET { return true }
+        let mode = opt_observe(feedback,number,pc).mode
+        if mode == 2 { return false }
+        if op == GET {
+            let site = rt.sites[f.first_site+d.c]
+            if site.inline_offset == 0 || site.shapes[0] == 0 { return false }
+        } else if op >= BIN && op < UN {
+            if !opt_numeric(op-BIN,mode) { return false }
+        } else if op != MOV && op != LOAD && op != ARG && op != SCOPED &&
+            op != STEP_LOCAL && op != UPDATE && op != AS_NUM { return false }
+        pc = d.next
+    }
+    false
+}
+
+priv fn opt_inline(mut g: OptGraph, b: u32, rt: Runtime, d: BaselineOp, state: u32,
+        mut r: Vec<u32>, obs: OptObservation, feedback: OptFeedback) -> bool {
+    let caller = rt.funcs[g.func]
+    let realm = rt.units[caller.unit].realm
+    // A strict tail invocation could replace its frame instead of pushing.
+    if caller.strict && tail_return(rt.code,d.next,d.a) { return false }
+    let number = obs.number
+    let target = obs.target
+    let args = d.b
+    let argc = d.c
+    let parameter = 0u32
+    if d.op == INVOKE {
+        let site = rt.sites[caller.first_site+d.c]
+        args = site.scratch.to_u32()
+        parameter = site.parameter.to_u32()
+        argc = if parameter == 0 { 0 } else { 1 }
+        if site.slot == DATA_SLOT && site.holder != 0 && site.epoch == rt.epoch && site.inherited != OF_STRING {
+            let value = rt.val(site.holder)
+            if rt.class_of(value) == CLASS_FUNCTION {
+                number = rt.heap[value.ix()+2].to_u32()
+                target = value.bits
+            }
+        }
+    }
+    if number >= rt.funcs.len() || !opt_small(rt,number,feedback) { return false }
+    let f = rt.funcs[number]
+    if rt.units[f.unit].realm != realm || (!f.strict && !(f.kind is .Arrow) && d.op == CALL) { return false }
+    let callee = r[args]
+    if d.op == INVOKE {
+        let site = rt.sites[caller.first_site+d.c]
+        callee = opt_property(mut g,b,state,site,r[d.b],NIL,rt.epoch)
+        if callee == NIL { return false }
+    }
+    let ref = opt_emit(mut g,b,OptNode { op:.Callee, rep:.Ref, x:callee, callee:target, imm:number, state })
+    let _ = opt_emit(mut g,b,OptNode { op:.Room, rep:.Effect, imm:f.regs, state })
+    let undef = opt_const(mut g,b,UNDEFINED)
+    if d.op == INVOKE {
+        let receiver = r[d.b]
+        r[args] = callee
+        r[args+1] = receiver
+        if parameter != 0 { r[args+2] = r[parameter-1] }
+    } else if d.op == BARE_CALL { r[args+1] = undef }
+    let parent = opt_save(mut g,g.func,d.next,r)
+    g.states[parent].args = args
+    g.states[parent].argc = argc
+    g.states[parent].dst = d.a
+    let _ = opt_emit(mut g,b,OptNode { op:.Enter, rep:.Effect, imm:number })
+    let local = Vec.filled(f.regs.to_u64(),undef)
+    local[1] = opt_emit(mut g,b,OptNode { op:.Environment, x:ref })
+    local[2] = if f.kind is .Arrow && rt.units[f.unit].tree.is_module { undef }
+        else if f.kind is .Arrow || (!f.strict && d.op == BARE_CALL) {
+            opt_const(mut g,b,rt.intrinsics[realm*INTRINSICS+P_GLOBAL])
+        } else { r[args+1] }
+    local[3] = callee
+    let pc = f.start
+    g.inlined += 1
+    loop {
+        let child = decode_base(rt,pc)
+        let op = child.op
+        let a = child.a
+        if op == RET { r[d.a] = local[a]; return true }
+        if op == MOV { local[a] = local[child.b] }
+        else if op == ARG { local[a] = if child.b < argc { r[args+2+child.b] } else { undef } }
+        else if op == LOAD { local[a] = opt_const(mut g,b,rt.consts[child.b | (child.c << 8)]) }
+        else {
+            let s = opt_save(mut g,number,pc,local,parent)
+            if op == GET {
+                local[a] = opt_property(mut g,b,s,rt.sites[f.first_site+child.c],local[child.b],NIL,rt.epoch)
+            } else if op == SCOPED {
+                let v = opt_emit(mut g,b,OptNode { op:.Scope, x:local[1], imm:child.b, bits:child.c.to_u64() })
+                local[a] = opt_emit(mut g,b,OptNode { op:.Present, x:v, state:s, present:true })
+            } else {
+                let mode = opt_observe(feedback,number,pc).mode
+                let _ = opt_arithmetic(mut g,b,rt,child,s,mut local,mode)
+            }
+        }
+        pc = child.next
+    }
+    false
+}

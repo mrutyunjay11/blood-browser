@@ -1,0 +1,204 @@
+namespace js
+
+priv fn opt_cond(op: u32) -> bool {
+    op == JFCMP || op == LOOP_LT || op == LOOP_GT || (op >= JF && op <= JDEF) || op == JEMPTY
+}
+
+priv fn opt_const(mut g: OptGraph, b: u32, v: Value) -> u32 {
+    opt_emit(mut g,b,OptNode { op:.Constant, bits:v.bits, present:!v.is_empty() })
+}
+
+priv fn opt_rhs(mut g: OptGraph, b: u32, rt: Runtime, r: [u32], c: u32) -> u32 {
+    if c < 128 { return r[c] }
+    if c < RHS_CONST { return opt_const(mut g,b,Value.int((c-128).to_i32())) }
+    if c < 0x8000_0000 { return opt_const(mut g,b,rt.consts[c & ~RHS_CONST]) }
+    r[c & 0x7fff_ffff]
+}
+
+priv fn opt_box(mut g: OptGraph, b: u32, x: u32) -> u32 {
+    opt_emit(mut g,b,OptNode { op:.Box, x, present:true })
+}
+
+priv fn opt_numeric(k: u32, mode: u8) -> bool {
+    mode < 2 && (k <= 3 || (mode == 0 && k >= 6 && k <= 11 && k != 8) || (k >= 12 && k <= 19))
+}
+
+/// Type guards produce an unboxed value. Keep the other operand on
+/// the guard for feedback (not part of its identity).
+priv fn opt_math(mut g: OptGraph, b: u32, state: u32, x: u32, y: u32, k: u32, mode: u8) -> u32 {
+    let fp = mode == 1 || k == 3
+    let rep = if fp { OptRep.F64 } else { OptRep.I32 }
+    let guard = if fp { OptOp.Number } else { OptOp.Int }
+    let left = opt_emit(mut g,b,OptNode { op:guard, rep, x, y, state })
+    let right = opt_emit(mut g,b,OptNode { op:guard, rep, x:y, y:x, state })
+    let check = !fp && k <= 2
+    opt_emit(mut g,b,OptNode {
+        op:if k >= 12 { .Compare } else if check { .Checked } else { .Arithmetic }
+        rep:if k >= 12 { .Bool } else { rep }
+        x:left, y:right, imm:k, state:if check { state } else { NIL }
+    })
+}
+
+priv fn opt_arithmetic(mut g: OptGraph, b: u32, rt: Runtime, d: BaselineOp, state: u32,
+        mut r: Vec<u32>, mode: u8) -> bool {
+    let op = d.op
+    if op == JFCMP || (op >= BIN && op < UN) {
+        let cmp = op == JFCMP
+        let k = if cmp { d.extra } else { op-BIN }
+        if !opt_numeric(k,mode) || (cmp && (k < 12 || d.c == NIL)) { return false }
+        let rhs = opt_rhs(mut g,b,rt,r,d.c)
+        let v = opt_math(mut g,b,state,r[if cmp { d.a } else { d.b }],rhs,k,mode)
+        if cmp { let _ = opt_emit(mut g,b,OptNode { op:.Branch, rep:.Effect, x:v, imm:JF }) }
+        else { r[d.a] = opt_box(mut g,b,v) }
+        return true
+    }
+    if op == AS_NUM {
+        let _ = opt_emit(mut g,b,OptNode { op:.Number, rep:.F64, x:r[d.b], state })
+        r[d.a] = r[d.b]
+        return true
+    }
+    let counted = op == LOOP_LT || op == LOOP_GT
+    if !counted && op != UPDATE && op != STEP_LOCAL { return false }
+    let dec = op == LOOP_GT || (!counted && d.c != 0)
+    let one = opt_const(mut g,b,Value.int(1))
+    let v = opt_math(mut g,b,state,r[if op == UPDATE { d.b } else { d.a }],one,if dec { 1 } else { 0 },mode)
+    r[d.a] = opt_box(mut g,b,v)
+    if counted {
+        // Read after increment: the bound may alias the counter. Both
+        // guards still resume with the pre-increment register map.
+        let rhs = opt_rhs(mut g,b,rt,r,d.c)
+        let cond = opt_math(mut g,b,state,r[d.a],rhs,if dec { 18 } else { 16 },mode)
+        let _ = opt_emit(mut g,b,OptNode { op:.Branch, rep:.Effect, x:cond, imm:op })
+    }
+    true
+}
+
+priv fn opt_property(mut g: OptGraph, b: u32, state: u32, site: Site, recv: u32, value: u32, epoch: u32) -> u32 {
+    let read = value == NIL
+    if read && site.key == js.sym.LENGTH && site.inline_offset == 0 {
+        let obj = opt_emit(mut g,b,OptNode { op:.Dense, rep:.Ref, x:recv, state })
+        return opt_emit(mut g,b,OptNode { op:.Length, x:obj })
+    }
+    if site.inline_offset != 0 && site.shapes[0] != 0 && (read || site.watched & 16 == 0) {
+        let obj = opt_emit(mut g,b,OptNode { op:.Shape, rep:.Ref, x:recv, shape:site.shapes[0], state })
+        if read { return opt_emit(mut g,b,OptNode { op:.Slot, x:obj, imm:site.inline_offset }) }
+        return opt_emit(mut g,b,OptNode { op:.WriteSlot, rep:.Effect, x:obj, y:value, imm:site.inline_offset })
+    }
+    if read && site.slot == DATA_SLOT && site.holder != 0 && site.epoch == epoch && site.inherited != OF_STRING {
+        let obj = opt_emit(mut g,b,OptNode { op:.Shape, rep:.Ref, x:recv, shape:site.inherited, state })
+        let _ = opt_emit(mut g,b,OptNode { op:.Epoch, rep:.Effect, imm:epoch, state })
+        return opt_emit(mut g,b,OptNode { op:.Holder, x:obj, imm:site.holder })
+    }
+    NIL
+}
+
+priv fn opt_lower(mut g: OptGraph, b: u32, rt: Runtime, d: BaselineOp, state: u32, mut r: Vec<u32>,
+        feedback: OptFeedback) {
+    let op = d.op
+    let a = d.a
+    let pc = g.blocks[b].pc
+    let f = rt.funcs[g.func]
+    if op == MOV { r[a] = r[d.b]; return }
+    if op == LOAD { r[a] = opt_const(mut g,b,rt.consts[d.b | (d.c << 8)]); return }
+    if op == ARG { r[a] = opt_emit(mut g,b,OptNode { op:.Argument, imm:d.b }); return }
+    if op == RET {
+        let _ = opt_emit(mut g,b,OptNode { op:.Return, rep:.Effect, x:r[a], state })
+        return
+    }
+    if op == JMP || op == JEMPTY || (op >= JF && op <= JDEF) {
+        let _ = opt_emit(mut g,b,OptNode { op:.Branch, rep:.Effect, imm:op, x:if op == JMP { NIL } else { r[a] } })
+        return
+    }
+    // Optional accelerator hints have a complete unfused fall-through.
+    if op == NATIVE_LOOP || op == NATIVE_ITER || op == NATIVE_MASK || op == LOOP_ENV { return }
+    let obs = opt_observe(feedback,g.func,pc)
+    let call = op == CALL || op == BARE_CALL || op == INVOKE
+    if obs.mode != 2 {
+        if opt_arithmetic(mut g,b,rt,d,state,mut r,obs.mode) { return }
+        if op == SCOPED {
+            let v = opt_emit(mut g,b,OptNode { op:.Scope, x:r[1], imm:d.b, bits:d.c.to_u64() })
+            r[a] = opt_emit(mut g,b,OptNode { op:.Present, x:v, state, present:true })
+            return
+        }
+        if op == GET || op == PUT {
+            let site = rt.sites[f.first_site+d.c]
+            let id = opt_property(mut g,b,state,site,r[d.b],if op == GET { NIL } else { r[a] },rt.epoch)
+            if id != NIL { if op == GET { r[a] = id }; return }
+        }
+        if op == INDEX || op == SETINDEX {
+            let obj = opt_emit(mut g,b,OptNode { op:.Dense, rep:.Ref, x:r[d.b], imm:op, state })
+            let key = opt_emit(mut g,b,OptNode { op:.Int, rep:.I32, x:r[d.c], state })
+            let cap = opt_emit(mut g,b,OptNode { op:.Capacity, rep:.I32, x:obj, lo:0 })
+            let idx = opt_emit(mut g,b,OptNode { op:.Bounds, rep:.I32, x:key, y:cap, state, lo:0 })
+            let at = opt_emit(mut g,b,OptNode { op:.Element, x:obj, y:idx })
+            let v = opt_emit(mut g,b,OptNode { op:.Present, x:at, state, present:true })
+            if op == INDEX { r[a] = v }
+            else { let _ = opt_emit(mut g,b,OptNode { op:.WriteElement, rep:.Effect, x:obj, y:idx, z:r[a] }) }
+            return
+        }
+        if call && opt_inline(mut g,b,rt,d,state,mut r,obs,feedback) { return }
+    }
+    // Full writeback and fresh definitions even for apparently unrelated
+    // registers: re-entrant JS and mapped arguments may change them.
+    let _ = opt_emit(mut g,b,OptNode { op:if call { .Call } else { .Generic }, rep:.Effect, state, imm:op })
+    for reg in 0u32..f.regs { r[reg] = opt_emit(mut g,b,OptNode { op:.Input, imm:reg }) }
+}
+
+priv fn opt_edge(mut g: OptGraph, b: u32, to: u32, jump: bool) {
+    if jump { g.blocks[b].taken = to } else { g.blocks[b].next = to }
+    if !g.blocks[to].pred.contains(b) { g.blocks[to].pred.push(b) }
+}
+
+/// Input is an already compiled Func index. The graph is valid only for
+/// this unit/code generation. Switch payload words are never decoded.
+pub fn opt_build(rt: Runtime, func: u32, feedback: OptFeedback) -> OptGraph {
+    let f = rt.funcs[func]
+    let g = OptGraph { func, regs:f.regs }
+    if f.start == NIL || f.start >= f.end { return move g }
+    let map = Vec.filled((f.end-f.start).to_u64(),NIL)
+    g.blocks.push(OptBlock { pc:f.start })
+    let pc = f.start
+    while pc < f.end {
+        map[pc-f.start] = g.blocks.len().to_u32()
+        g.blocks.push(OptBlock { pc })
+        let d = decode_base(rt,pc)
+        pc = d.next
+        if d.op == SWITCH { pc += (d.c+1)*2 }
+    }
+    opt_edge(mut g,0,1,false)
+    for i in 1..g.blocks.len() {
+        let b = i.to_u32()
+        let d = decode_base(rt,g.blocks[b].pc)
+        if d.op == JMP || opt_cond(d.op) {
+            if d.b >= f.start && d.b < f.end && map[d.b-f.start] != NIL {
+                opt_edge(mut g,b,map[d.b-f.start],true)
+            }
+        }
+        if d.op != JMP && d.op != RET && d.next < f.end && map[d.next-f.start] != NIL {
+            opt_edge(mut g,b,map[d.next-f.start],false)
+        }
+    }
+    opt_order(mut g)
+    for i in 0..g.order.len() {
+        let b = g.order[i]
+        let r: Vec<u32> = []
+        if b != 0 && g.blocks[b].pred.len() == 1 {
+            let p = g.blocks[b].pred[0]
+            r = g.blocks[p].out.clone()
+        } else {
+            for reg in 0u32..f.regs {
+                r.push(opt_emit(mut g,b,OptNode { op:if b == 0 { .Input } else { .Phi }, imm:reg }))
+            }
+        }
+        if b != 0 {
+            let at = g.blocks[b].pc
+            let state = opt_save(mut g,func,at,r)
+            opt_lower(mut g,b,rt,decode_base(rt,at),state,mut r,feedback)
+        }
+        g.blocks[b].out = move r
+        let count = 0u32
+        for id in g.blocks[b].code { if opt_guard(g.nodes[id].op) { count += 1 } }
+        g.blocks[b].before = count
+    }
+    move g
+}
