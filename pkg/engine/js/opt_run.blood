@@ -1,0 +1,227 @@
+namespace js
+
+/// The reference machine keeps even unboxed temporaries in Value containers.
+/// Their representation controls conversion at Box and the arithmetic selected.
+pub struct OptRun {
+    pub result: Value = EMPTY
+    pub resume: u32 = NIL
+    pub reason: u32 = NIL
+    pub visits: Vec<u64> = []
+    pub checks: u64 = 0
+    pub generic: u64 = 0
+    pub entered: u64 = 0
+}
+
+priv fn opt_publish(mut rt: Runtime, base: u32, regs: [u32], v: [Value]) {
+    for i in 0..regs.len() { rt.stack[base.to_u64()+i] = v[regs[i]] }
+}
+
+/// Materialize outermost first. The caller's pc is already past the
+/// inlined call; the callee returns to its original absolute destination.
+priv fn opt_restore(mut rt: Runtime, g: OptGraph, state: u32, v: [Value]) fails { Throw } {
+    let path: Vec<u32> = []
+    let s = state
+    while s != NIL { path.push(s); s = g.states[s].parent }
+    while !path.is_empty() {
+        let id = path.pop() ?? NIL
+        let outer = g.states[id].parent
+        if outer != NIL {
+            let from = rt.frames[rt.frames.len()-1].base
+            push_frame(mut rt,from+g.states[outer].args,g.states[outer].argc,UNDEFINED,from+g.states[outer].dst)?
+        }
+        let fi = rt.frames.len()-1
+        let base = rt.frames[fi].base
+        opt_publish(mut rt,base,g.states[id].regs,v)
+        rt.frames[fi].pc = g.states[id].pc
+    }
+}
+
+priv fn opt_condition(rt: Runtime, op: u32, v: Value) -> bool {
+    match op {
+        JMP => true
+        JF => !rt.truthy(v)
+        JT => rt.truthy(v)
+        JNULL => v.is_nullish()
+        JDEF => !v.is_undefined()
+        JEMPTY => v.is_empty()
+        _ => v == TRUE
+    }
+}
+
+priv fn opt_array_ok(rt: Runtime, v: Value, write: bool) -> bool {
+    if rt.class_of(v) != CLASS_ARRAY { return false }
+    if !write { return true }
+    let o = v.ix()
+    rt.heap[o] & (HF_FROZEN_ELEMS | HF_SEALED_ELEMS | HF_NO_EXTEND | HF_FIXED_LENGTH | HF_PROTO) == 0 &&
+        rt.shapes[rt.shape_of(o)].flags & (SF_INDEXES | SF_NO_EXTEND) == 0 && !rt.inherits_elements(o)
+}
+
+/// Record an observed script callee, not an address to dereference later.
+/// The compiled guard compares both identity and function number.
+priv fn opt_target(mut feedback: OptFeedback, rt: Runtime, g: OptGraph, pc: u32) {
+    let d = decode_base(rt,pc)
+    let base = rt.frames[0].base
+    let f = rt.stack[base+d.b]
+    if d.op == INVOKE {
+        let site = rt.sites[rt.frames[0].first_site+d.c]
+        if !f.is_object() || site.inline_offset == 0 || site.shapes[0] != rt.shape_of(f.ix()) { return }
+        f = rt.val(f.ix()+site.inline_offset)
+    }
+    if rt.class_of(f) != CLASS_FUNCTION { return }
+    let s = opt_observe(feedback,g.func,pc)
+    s.target = f.bits
+    s.number = rt.heap[f.ix()+2].to_u32()
+    opt_record(mut feedback,s)
+}
+
+/// Start at the prologue of a fresh root frame. A guard failure returns
+/// without executing the failing bytecode. Generic instructions instead
+/// use the baseline's one-operation contract, with a full reload barrier.
+pub fn opt_run(mut rt: Runtime, g: OptGraph, mut feedback: OptFeedback) -> OptRun fails { Throw } {
+    let frame = rt.frames[0]
+    let base = frame.base
+    let values = Vec.filled(g.nodes.len(),UNDEFINED)
+    let incoming = Vec.filled(g.regs.to_u64(),UNDEFINED)
+    let run = OptRun { visits:Vec.filled(g.blocks.len(),0u64) }
+    let b = 0u32
+    let pred = NIL
+    loop {
+        run.visits[b] += 1
+        let pc = g.blocks[b].pc
+        let d = decode_base(rt,pc)
+        let taken = false
+        let slow = false
+        // Parallel edge copies. Read all phi sources before overwriting
+        // even one, including on self edges and cycles of length > 1.
+        if g.blocks[b].pred.len() > 1 {
+            for id in g.blocks[b].code {
+                let n = g.nodes[id]
+                if !n.dead && n.op is .Phi { incoming[n.imm] = values[g.blocks[pred].out[n.imm]] }
+            }
+        }
+        for id in g.blocks[b].code {
+            let n = g.nodes[id]
+            if n.dead { continue }
+            let x = if n.x == NIL { UNDEFINED } else { values[n.x] }
+            let y = if n.y == NIL { UNDEFINED } else { values[n.y] }
+            let val = x
+            let miss = false
+            if opt_guard(n.op) { run.checks += 1 }
+            match n.op {
+                .Input => { val = rt.stack[base+n.imm] }
+                .Argument => { val = if n.imm < frame.argc { rt.stack[frame.args+n.imm] } else { UNDEFINED } }
+                .Phi => { val = incoming[n.imm] }
+                .Constant => { val = Value { bits:n.bits } }
+                .Box => { if g.nodes[n.x].rep is .F64 { val = Value.num(x.as_num()) } }
+                .Unbox => { if n.rep is .F64 { val = Value.double(x.as_num()) } }
+                .Int => { miss = !x.is_int() }
+                .Number => { miss = !x.is_number(); if !miss { val = Value.double(x.as_num()) } }
+                .Shape => { miss = !x.is_object() || rt.shape_of(x.ix()) != n.shape }
+                .Epoch => { miss = rt.epoch != n.imm }
+                .Callee => {
+                    miss = x.bits != n.callee || rt.class_of(x) != CLASS_FUNCTION || rt.heap[x.ix()+2].to_u32() != n.imm
+                }
+                .Room => {
+                    miss = rt.fuel <= 1 || rt.frames.len() >= 16000 || rt.host.tools.recording_coverage ||
+                        rt.top.to_u64()+n.imm.to_u64() > rt.max_stack
+                }
+                .Enter => { rt.fuel -= 1; run.entered += 1 }
+                .Environment => { val = rt.val(x.ix()+3) }
+                .Dense => { miss = !opt_array_ok(rt,x,n.imm == SETINDEX) }
+                .Capacity => {
+                    let cap = std.num.min(rt.list_cap(rt.elems(x.ix())),rt.array_len(x.ix()))
+                    val = Value.int(std.num.min(cap,2147483647u32).to_i32())
+                }
+                .Bounds => { miss = x.as_int() < 0 || x.as_int() >= y.as_int() }
+                .Present => { miss = x.is_empty() }
+                .Checked | .Arithmetic | .Compare => {
+                    val = opt_number(n.imm,x,y,g.nodes[n.x].rep is .F64)
+                    miss = val.is_empty()
+                }
+                .Length => { val = rt.val(x.ix()+2) }
+                .Element => { val = rt.list_get(rt.elems(x.ix()),y.ix()) }
+                .WriteElement => { let list = rt.elems(x.ix()); rt.list_set(list,y.ix(),values[n.z]) }
+                .Scope => { val = rt.val(env_slot(rt,scope_out(rt,x,n.imm),n.bits.to_u32())) }
+                .Slot => { val = rt.val(x.ix()+n.imm) }
+                .Holder => { val = rt.val(n.imm) }
+                .WriteSlot => { rt.heap[x.ix()+n.imm] = y.bits }
+                .Branch => { taken = opt_condition(rt,n.imm,x) }
+                .Return => {
+                    if rt.handlers.len() != frame.handler || frame.flags != 0 {
+                        opt_restore(mut rt,g,n.state,values)?
+                        run.resume = pc
+                    } else { run.result = x }
+                    return move run
+                }
+                .Generic | .Call => {
+                    opt_restore(mut rt,g,n.state,values)?
+                    if n.op is .Call { opt_target(mut feedback,rt,g,pc) }
+                    run.generic += 1
+                    slow = true
+                    let packet = (pc.to_u64() << 32) | (rt.fuel.to_u64() & 0x00ff_ffff)
+                    let result = baseline_exit(mut rt,packet)?
+                    if !result.is_empty() { run.result = result; return move run }
+                    taken = rt.frames[0].pc != d.next
+                }
+            }
+            if miss {
+                let s = n.state
+                opt_failed(mut feedback,g.states[s].func,g.states[s].pc,n.op,x,y)
+                opt_restore(mut rt,g,s,values)?
+                run.reason = id
+                run.resume = g.states[s].pc
+                return move run
+            }
+            values[id] = val
+        }
+        if b != 0 && !slow && (d.op == LOOP_LT || d.op == LOOP_GT ||
+            (taken && d.op != JFCMP && d.b < d.next)) {
+            if rt.fuel <= 1 {
+                opt_publish(mut rt,base,g.blocks[b].out,values)
+                rt.frames[0].pc = d.next
+            }
+            charge_base(mut rt)?
+        }
+        pred = b
+        b = if taken { g.blocks[b].taken } else { g.blocks[b].next }
+        if b == NIL {
+            // Non-local transfers never jump into an arbitrary SSA region.
+            run.resume = rt.frames[0].pc
+            return move run
+        }
+    }
+    move run
+}
+
+/// Differential driver for ordinary zero-argument roots, not a page hook.
+/// A miss resumes the real interpreter, including its exception machinery.
+pub fn opt_invoke(mut rt: Runtime, f: Value, g: OptGraph, mut feedback: OptFeedback) -> OptRun fails { Throw } {
+    if !rt.frames.is_empty() || !rt.handlers.is_empty() || rt.class_of(f) != CLASS_FUNCTION ||
+        rt.heap[f.ix()+2].to_u32() != g.func || g.blocks.is_empty() || rt.funcs[g.func].generator ||
+        rt.funcs[g.func].async_fn || rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) ||
+        rt.top.to_u64()+2 > rt.max_stack {
+        let result = rt.call_open(f,UNDEFINED,[])?
+        return OptRun { result }
+    }
+    let top = rt.top
+    let realm = rt.realm
+    let target = rt.new_target
+    rt.tick()?
+    rt.depth += 1
+    rt.new_target = UNDEFINED
+    defer {
+        rt.depth -= 1
+        rt.top = top
+        rt.new_target = target
+        rt.realm = realm
+        rt.frames.truncate(0)
+        rt.handlers.truncate(0)
+    }
+    let _ = rt.push(f)
+    let _ = rt.push(UNDEFINED)
+    baseline_start(mut rt,top)?
+    let run = opt_run(mut rt,g,mut feedback)?
+    if run.resume != NIL { run.result = run_frames(mut rt,0,0)? }
+    rt.tick()?
+    move run
+}

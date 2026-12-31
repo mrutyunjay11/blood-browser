@@ -1,0 +1,80 @@
+namespace js
+
+/// Every run has fresh local state. Include a mutation in the checksum
+/// so replay of the instruction preceding a side exit is observable.
+priv fn opt_pair(src: str, fail_inside: bool = false, train: bool = false) fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns()+30000000000)
+    let result = try {
+        let f = rt.eval_script(src,"ssa")?
+        let _ = rt.push(f)
+        let expected = rt.call_open(f,UNDEFINED,[])?
+        let _ = rt.push(expected)
+        let index = rt.heap[f.ix()+2].to_u32()
+        let feedback = OptFeedback {}
+        let failed = false
+        let inline = false
+        for turn in 0..3 {
+            let g = opt_build(rt,index,feedback)
+            assert opt_verify(g)
+            opt_optimize(mut g)
+            assert opt_verify(g)
+            let run = opt_invoke(mut rt,f,g,mut feedback)?
+            assert rt.same_value(run.result,expected)
+            assert rt.frames.is_empty() && rt.handlers.is_empty()
+            if run.reason != NIL {
+                let b = g.nodes[run.reason].block
+                failed = failed || run.visits[b] > 1
+            }
+            if run.entered > 0 { inline = true }
+            if turn == 2 { assert !opt_print(g).is_empty() }
+        }
+        assert !fail_inside || failed
+        assert !train || inline
+        true
+    } catch { Throw { .. } => false }
+    assert result
+}
+
+test "SSA arithmetic, parallel phis, sign of zero and side effects" {
+    opt_pair("()=>{let x=2,y=3;for(let i=0;i<101;i++){let t=x;x=y;y=t}return x*10+y}")?
+    opt_pair("()=>{let o={a:1};for(let i=0;i<80;i++)o.a=o.a+2;return o.a}")?
+    opt_pair("()=>{let x=3;for(let i=0;i<20;i++)x=x/2;return x}")?
+    opt_pair("()=>{let x=0;for(let i=0;i<10;i++)x=x*-1;return 1/x}")?
+    opt_pair("()=>{let x=1;try{for(let i=0;i<9;i++){if(i===7)throw x;x+=3}}catch(e){x+=e}return x}")?
+}
+
+test "SSA overflow at iteration 900 restores all loop registers" {
+    opt_pair("()=>{let n=2147482747,t=0;for(let i=0;i<920;i++){t++;n++}return n+t}",true)?
+}
+
+test "SSA observed closure inlining" {
+    opt_pair("(()=>{function twice(x){return x+x}return ()=>{let t=0;for(let i=0;i<20;i++)t+=twice(i);return t}})()",false,true)?
+}
+
+test "SSA verifier rejects unguarded exits and non-dominating state values" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ok = try {
+        let f = rt.eval_script("()=>{let n=1;for(let i=0;i<10;i++)n+=i;return n}","verify")?
+        let _ = rt.call_open(f,UNDEFINED,[])?
+        let g = opt_build(rt,rt.heap[f.ix()+2].to_u32(),OptFeedback {})
+        assert opt_verify(g)
+        let found = false
+        for i in 0..g.nodes.len() {
+            if opt_guard(g.nodes[i].op) {
+                let s = g.nodes[i].state
+                g.nodes[i].state = NIL
+                assert !opt_verify(g)
+                g.nodes[i].state = s
+                g.states[s].regs[0] = i.to_u32()
+                assert !opt_verify(g)
+                found = true
+                break
+            }
+        }
+        found
+    } catch { Throw { .. } => false }
+    assert ok
+}
