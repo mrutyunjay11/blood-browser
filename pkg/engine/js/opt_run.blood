@@ -77,8 +77,14 @@ priv fn opt_target(mut feedback: OptFeedback, rt: Runtime, g: OptGraph, pc: u32)
 /// Start at the prologue of a fresh root frame. A guard failure returns
 /// without executing the failing bytecode. Generic instructions instead
 /// use the baseline's one-operation contract, with a full reload barrier.
-pub fn opt_run(mut rt: Runtime, g: OptGraph, mut feedback: OptFeedback) -> OptRun fails { Throw } {
-    let frame = rt.frames[0]
+/// Region mode also accepts a borrowed top frame (including an OSR entry).
+/// Stop before any operation whose slow helper assumes root-frame ownership.
+pub fn opt_run(mut rt: Runtime, g: OptGraph, mut feedback: OptFeedback, borrowed: bool = false) -> OptRun fails { Throw } {
+    let fi = rt.frames.len()-1
+    let frame = rt.frames[fi]
+    if g.blocks.is_empty() || frame.func != g.func || frame.pc != g.blocks[0].pc {
+        return OptRun { resume:frame.pc }
+    }
     let base = frame.base
     let values = Vec.filled(g.nodes.len(),UNDEFINED)
     let incoming = Vec.filled(g.regs.to_u64(),UNDEFINED)
@@ -122,10 +128,16 @@ pub fn opt_run(mut rt: Runtime, g: OptGraph, mut feedback: OptFeedback) -> OptRu
                     miss = x.bits != n.callee || rt.class_of(x) != CLASS_FUNCTION || rt.heap[x.ix()+2].to_u32() != n.imm
                 }
                 .Room => {
-                    miss = rt.fuel <= 1 || rt.frames.len() >= 16000 || rt.host.tools.recording_coverage ||
+                    miss = rt.frames.len() >= 16000 || rt.host.tools.recording_coverage ||
                         rt.top.to_u64()+n.imm.to_u64() > rt.max_stack
                 }
-                .Enter => { rt.fuel -= 1; run.entered += 1 }
+                .Enter => {
+                    // The call window is live during the poll. Publish it
+                    // before collection, just as a non-inlined CALL would.
+                    if rt.fuel <= 1 { opt_restore(mut rt,g,n.state,values)? }
+                    charge_base(mut rt)?
+                    run.entered += 1
+                }
                 .Environment => { val = rt.val(x.ix()+3) }
                 .Dense => { miss = !opt_array_ok(rt,x,n.imm == SETINDEX) }
                 .Capacity => {
@@ -147,7 +159,7 @@ pub fn opt_run(mut rt: Runtime, g: OptGraph, mut feedback: OptFeedback) -> OptRu
                 .WriteSlot => { rt.heap[x.ix()+n.imm] = y.bits }
                 .Branch => { taken = opt_condition(rt,n.imm,x) }
                 .Return => {
-                    if rt.handlers.len() != frame.handler || frame.flags != 0 {
+                    if borrowed || fi != 0 || rt.handlers.len() != frame.handler || frame.flags != 0 {
                         opt_restore(mut rt,g,n.state,values)?
                         run.resume = pc
                     } else { run.result = x }
@@ -155,18 +167,19 @@ pub fn opt_run(mut rt: Runtime, g: OptGraph, mut feedback: OptFeedback) -> OptRu
                 }
                 .Generic | .Call => {
                     opt_restore(mut rt,g,n.state,values)?
+                    if borrowed || fi != 0 { run.resume = pc; return move run }
                     if n.op is .Call { opt_target(mut feedback,rt,g,pc) }
                     run.generic += 1
                     slow = true
-                    let packet = (pc.to_u64() << 32) | (rt.fuel.to_u64() & 0x00ff_ffff)
-                    let result = baseline_exit(mut rt,packet)?
+                    if n.imm == NIL { run.resume = pc; return move run }
+                    let result = opt_step(mut rt,frame,pc,d)?
                     if !result.is_empty() { run.result = result; return move run }
                     taken = rt.frames[0].pc != d.next
                 }
             }
             if miss {
                 let s = n.state
-                opt_failed(mut feedback,g.states[s].func,g.states[s].pc,n.op,x,y)
+                if !(n.op is .Room) { opt_failed(mut feedback,g.states[s].func,n.origin,n.op,if n.reversed { y } else { x },if n.reversed { x } else { y }) }
                 opt_restore(mut rt,g,s,values)?
                 run.reason = id
                 run.resume = g.states[s].pc
@@ -174,11 +187,11 @@ pub fn opt_run(mut rt: Runtime, g: OptGraph, mut feedback: OptFeedback) -> OptRu
             }
             values[id] = val
         }
-        if b != 0 && !slow && (d.op == LOOP_LT || d.op == LOOP_GT ||
+        if b != 0 && !g.blocks[b].bridge && !slow && (d.op == LOOP_LT || d.op == LOOP_GT ||
             (taken && d.op != JFCMP && d.b < d.next)) {
             if rt.fuel <= 1 {
                 opt_publish(mut rt,base,g.blocks[b].out,values)
-                rt.frames[0].pc = d.next
+                rt.frames[fi].pc = d.next
             }
             charge_base(mut rt)?
         }
@@ -186,7 +199,7 @@ pub fn opt_run(mut rt: Runtime, g: OptGraph, mut feedback: OptFeedback) -> OptRu
         b = if taken { g.blocks[b].taken } else { g.blocks[b].next }
         if b == NIL {
             // Non-local transfers never jump into an arbitrary SSA region.
-            run.resume = rt.frames[0].pc
+            run.resume = rt.frames[fi].pc
             return move run
         }
     }
@@ -224,4 +237,30 @@ pub fn opt_invoke(mut rt: Runtime, f: Value, g: OptGraph, mut feedback: OptFeedb
     if run.resume != NIL { run.result = run_frames(mut rt,0,0)? }
     rt.tick()?
     move run
+}
+
+/// Reuse the baseline slow-step contract. The IR also admits ordinary
+/// slow_op instructions that the baseline hands off permanently. With
+/// handlers active leave all unwinding to the original dispatcher.
+priv fn opt_step(mut rt: Runtime, frame: Frame, pc: u32, d: BaselineOp) -> Value fails { Throw } {
+    if rt.handlers.is_empty() {
+        let op = d.op
+        if op == REGEXP_LITERAL || op == TO_ARGS || op == REST || op == DEL || op == FOR_KEYS ||
+            op == METHOD || op == ACCESS || op == PROTO || op == PARAMETERS_DONE ||
+            op == NEW_LIST || op == DIRECT_LIST || (op == NEXT && d.c != 0) {
+            rt.frames[0].pc = d.next
+            slow_op(mut rt,frame,op,frame.base+d.a,d.b,d.c)?
+            return EMPTY
+        }
+        if op == COERCIBLE {
+            rt.frames[0].pc = d.next
+            if rt.stack[frame.base+d.a].is_nullish() { fail rt.type_error("Cannot destructure null or undefined") }
+            return EMPTY
+        }
+    }
+    // A strict tail call must not acquire even one extra JS frame.
+    if (d.op == CALL || d.op == BARE_CALL || d.op == INVOKE) && rt.funcs[frame.func].strict &&
+        rt.handlers.is_empty() && tail_return(rt.code,d.next,d.a) { return run_frames(mut rt,0,0)? }
+    let packet = (pc.to_u64() << 32) | (rt.fuel.to_u64() & 0x00ff_ffff)
+    baseline_exit(mut rt,packet)?
 }

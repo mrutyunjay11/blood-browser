@@ -72,7 +72,7 @@ priv fn opt_inline(mut g: OptGraph, b: u32, rt: Runtime, d: BaselineOp, state: u
     g.states[parent].args = args
     g.states[parent].argc = argc
     g.states[parent].dst = d.a
-    let _ = opt_emit(mut g,b,OptNode { op:.Enter, rep:.Effect, imm:number })
+    let _ = opt_emit(mut g,b,OptNode { op:.Enter, rep:.Effect, imm:number, state:parent })
     let local = Vec.filled(f.regs.to_u64(),undef)
     local[1] = opt_emit(mut g,b,OptNode { op:.Environment, x:ref })
     local[2] = if f.kind is .Arrow && rt.units[f.unit].tree.is_module { undef }

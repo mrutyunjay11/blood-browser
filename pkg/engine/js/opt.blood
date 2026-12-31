@@ -19,6 +19,9 @@ pub struct OptNode {
     pub x: u32 = NIL, pub y: u32 = NIL, pub z: u32 = NIL
     pub imm: u32 = 0
     pub bits: u64 = 0
+    /// Original feedback site, independent of a relocated exit PC.
+    pub origin: u32 = NIL
+    pub reversed: bool = false
     pub state: u32 = NIL
     pub block: u32 = NIL
     pub lo: i64 = -2147483648
@@ -52,6 +55,7 @@ pub struct OptBlock {
     pub dom: u32 = NIL
     pub rank: u32 = NIL
     pub before: u32 = 0
+    pub bridge: bool = false
 }
 
 pub struct OptGraph {
@@ -95,7 +99,7 @@ pub fn opt_failed(mut f: OptFeedback, func: u32, pc: u32, op: OptOp, x: Value, y
     s.left = x.bits
     s.right = y.bits
     s.failures += 1
-    s.mode = if s.mode == 0 && (op is .Checked || (op is .Int && x.is_number())) { 1 } else { 2 }
+    s.mode = if s.mode == 0 && (op is .Checked || (op is .Int && x.is_number() && y.is_number())) { 1 } else { 2 }
     opt_record(mut f,s)
 }
 
@@ -109,6 +113,7 @@ priv fn opt_emit(mut g: OptGraph, b: u32, node: OptNode) -> u32 {
     let n = node
     let id = g.nodes.len().to_u32()
     n.block = b
+    if n.state != NIL { n.origin = g.states[n.state].pc }
     g.nodes.push(n)
     g.blocks[b].code.push(id)
     id

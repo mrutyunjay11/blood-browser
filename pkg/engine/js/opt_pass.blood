@@ -224,7 +224,7 @@ priv fn opt_hoist(mut g: OptGraph) {
         let head = h.to_u32()
         let p = g.blocks[h].pred[0]
         let end = g.blocks[h].pred[1]
-        if p >= head || end < head || g.blocks[p].rank == NIL || g.blocks[end].rank == NIL ||
+        if (p >= head && !g.blocks[p].bridge) || end < head || g.blocks[p].rank == NIL || g.blocks[end].rank == NIL ||
             g.blocks[p].taken != NIL || g.blocks[p].next != head || !opt_dom(g,head,end) { continue }
         let kills = 0u32
         let valid = true
@@ -264,11 +264,91 @@ priv fn opt_hoist(mut g: OptGraph) {
     }
 }
 
+/// A conditional predecessor is not itself a preheader. Split only its
+/// entry edge: speculation must not execute on zero-trip paths.
+priv fn opt_split(mut g: OptGraph) {
+    let count = g.blocks.len()
+    for i in 1..count {
+        let h = i.to_u32()
+        if g.blocks[h].rank == NIL || g.blocks[h].pred.len() != 2 { continue }
+        let p = g.blocks[h].pred[0]
+        let end = g.blocks[h].pred[1]
+        if p >= h || g.blocks[p].rank == NIL || end < h || g.blocks[p].taken == NIL ||
+            g.blocks[p].next == g.blocks[p].taken { continue }
+        let edge = g.blocks.len().to_u32()
+        let input = g.blocks[p].out.clone()
+        let pc = g.blocks[p].pc
+        g.blocks.push(OptBlock { pc, bridge:true, next:h, pred:[p], out:move input })
+        if g.blocks[p].next == h { g.blocks[p].next = edge } else { g.blocks[p].taken = edge }
+        g.blocks[h].pred[0] = edge
+    }
+    if g.blocks.len() != count {
+        for i in 0..g.blocks.len() { g.blocks[i].rank = NIL; g.blocks[i].dom = NIL }
+        g.order.clear()
+        opt_order(mut g)
+    }
+}
+
 pub fn opt_optimize(mut g: OptGraph) {
+    opt_split(mut g)
     opt_phis(mut g)
     opt_simplify(mut g)
     opt_phis(mut g)
+    opt_ranges(mut g)
     opt_hoist(mut g)
     opt_simplify(mut g)
     opt_dead(mut g)
+}
+
+/// Compute a conservative union of incoming integer ranges. No wrapping
+/// recurrence assumptions: every back-edge input must itself prove int32.
+/// A taken signed comparison further restricts the compared input on
+/// that edge, independently of how the value was computed.
+priv fn opt_phi_range(g: OptGraph, phi: OptNode) -> (bool,i64,i64) {
+    let lo = 2147483647i64
+    let hi = -2147483648i64
+    for p in g.blocks[phi.block].pred {
+        if g.blocks[p].rank == NIL { continue }
+        let id = g.blocks[p].out[phi.imm]
+        let n = g.nodes[id]
+        let l = -2147483648i64
+        let h = 2147483647i64
+        if n.op is .Constant {
+            let v = Value { bits:n.bits }
+            if !v.is_int() { return (false,l,h) }
+            l = v.as_int().to_i64()
+            h = l
+        } else if n.op is .Box && g.nodes[n.x].rep is .I32 {
+            l = g.nodes[n.x].lo
+            h = g.nodes[n.x].hi
+            if g.blocks[p].taken == phi.block && g.blocks[p].next != phi.block {
+                for op in g.blocks[p].code {
+                    let branch = g.nodes[op]
+                    if !(branch.op is .Branch) || (branch.imm != LOOP_LT && branch.imm != LOOP_GT) { continue }
+                    let cond = g.nodes[branch.x]
+                    if !(cond.op is .Compare) || cond.x != n.x || !(g.nodes[cond.y].rep is .I32) { continue }
+                    if cond.imm == 16 { h = std.num.min(h,g.nodes[cond.y].hi-1) }
+                    if cond.imm == 18 { l = std.num.max(l,g.nodes[cond.y].lo+1) }
+                }
+            }
+        } else { return (false,l,h) }
+        lo = std.num.min(lo,l)
+        hi = std.num.max(hi,h)
+    }
+    (lo <= hi,lo,hi)
+}
+
+priv fn opt_ranges(mut g: OptGraph) {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.dead || !(n.op is .Int | .Number) || !(g.nodes[n.x].op is .Phi) { continue }
+        let (known,lo,hi) = opt_phi_range(g,g.nodes[n.x])
+        if known {
+            g.nodes[i].op = .Unbox
+            g.nodes[i].state = NIL
+            g.nodes[i].y = NIL
+            g.nodes[i].lo = lo
+            g.nodes[i].hi = hi
+        }
+    }
 }

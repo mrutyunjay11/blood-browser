@@ -125,3 +125,49 @@ test "SSA midpoint getter, disappearing element and callee replacement" {
     opt_pair("(()=>{function f(i){return i+1}function g(i){return i*2}return ()=>{let t=0;for(let i=0;i<10;i++){let h=i===4?g:f;t+=h(i)}return t}})()",true,true)?
     opt_pair("(()=>{function f(x){return x*2}return ()=>{let s=0;for(let i=0;i<8;i++)s+=f(i===5?0.5:i);return s}})()",true,true)?
 }
+
+test "SSA prototype method and mid-loop prototype getter" {
+    opt_pair("(()=>{class P{m(x){return this.k+x}}const p=new P();p.k=3;return ()=>{let t=0;for(let i=0;i<24;i++)t+=p.m(i);return t}})()",false,true)?
+    opt_pair("()=>{let p={},o={x:2},t=0;for(let i=0;i<8;i++){if(i===4){Object.defineProperty(p,'x',{get:()=>9});Object.setPrototypeOf(o,p);Reflect.deleteProperty(o,'x')}t+=o.x}return t}",true)?
+}
+
+test "SSA optimized reloads, existing-slot stores, holes and aliases" {
+    opt_pair("()=>{let a={v:2}, b=a,s=0;for(let i=0;i<50;i++){let x=a.v;b.v=x+1;s+=a.v}return s}")?
+    opt_pair("()=>{let a=[3,4,5,6];let s=0;for(let i=0;i<8;i++){s+=a[3];a[2]=s;s+=a[2]}return s}")?
+    opt_pair("()=>{let a={v:0};function change(x){x.v++}let t=0;for(let i=0;i<12;i++){t+=a.v;change(a);t+=a.v}return t}")?
+    opt_pair("()=>{let t=0;for(let i=0;i<50;i++){switch(i&3){case 0:t+=1;break;case 1:t+=3;break;case 2:t+=5;break;default:t+=9}}return t}")?
+}
+
+test "SSA loop motion and range proofs remove checks" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ok = try {
+        let f = rt.eval_script("(()=>{let o={x:2};return ()=>{let t=0;for(let i=0;i<40;i++){t+=o.x;t+=o.x}return t}})()","motion")?
+        let _ = rt.push(f)
+        let expected = rt.call_open(f,UNDEFINED,[])?
+        let feedback = OptFeedback {}
+        let g = opt_build(rt,rt.heap[f.ix()+2].to_u32(),feedback)
+        let guards = 0u32
+        for n in g.nodes { if opt_guard(n.op) { guards += 1 } }
+        opt_optimize(mut g)
+        assert opt_verify(g)
+        let remaining = 0u32
+        let loads = 0u32
+        let unboxed = false
+        let moved = false
+        for n in g.nodes {
+            if n.dead { continue }
+            if opt_guard(n.op) { remaining += 1 }
+            if n.op is .Slot { loads += 1 }
+            if n.op is .Unbox { unboxed = true }
+            if n.op is .Shape && n.origin != g.blocks[n.block].pc { moved = true }
+        }
+        assert remaining < guards
+        assert loads == 1
+        assert moved && unboxed
+        let r = opt_invoke(mut rt,f,g,mut feedback)?
+        assert r.reason == NIL && r.result == expected
+        true
+    } catch { Throw { .. } => false }
+    assert ok
+}

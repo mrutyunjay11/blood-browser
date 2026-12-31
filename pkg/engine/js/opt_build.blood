@@ -1,7 +1,7 @@
 namespace js
 
 priv fn opt_cond(op: u32) -> bool {
-    op == JFCMP || op == LOOP_LT || op == LOOP_GT || (op >= JF && op <= JDEF) || op == JEMPTY
+    op == ENUM_NEXT || op == JFCMP || op == LOOP_LT || op == LOOP_GT || (op >= JF && op <= JDEF) || op == JEMPTY
 }
 
 priv fn opt_const(mut g: OptGraph, b: u32, v: Value) -> u32 {
@@ -30,7 +30,7 @@ priv fn opt_math(mut g: OptGraph, b: u32, state: u32, x: u32, y: u32, k: u32, mo
     let rep = if fp { OptRep.F64 } else { OptRep.I32 }
     let guard = if fp { OptOp.Number } else { OptOp.Int }
     let left = opt_emit(mut g,b,OptNode { op:guard, rep, x, y, state })
-    let right = opt_emit(mut g,b,OptNode { op:guard, rep, x:y, y:x, state })
+    let right = opt_emit(mut g,b,OptNode { op:guard, rep, x:y, y:x, state, reversed:true })
     let check = !fp && k <= 2
     opt_emit(mut g,b,OptNode {
         op:if k >= 12 { .Compare } else if check { .Checked } else { .Arithmetic }
@@ -151,10 +151,23 @@ priv fn opt_edge(mut g: OptGraph, b: u32, to: u32, jump: bool) {
 
 /// Input is an already compiled Func index. The graph is valid only for
 /// this unit/code generation. Switch payload words are never decoded.
-pub fn opt_build(rt: Runtime, func: u32, feedback: OptFeedback) -> OptGraph {
+pub fn opt_build(rt: Runtime, func: u32, feedback: OptFeedback, start: u32 = NIL) -> OptGraph {
     let f = rt.funcs[func]
     let g = OptGraph { func, regs:f.regs }
     if f.start == NIL || f.start >= f.end { return move g }
+    // Bound the product of window width and snapshot count. Pathological
+    // functions retain a valid one-block interpreter continuation.
+    if (f.end-f.start).to_u64()*f.regs.to_u64() > 1000000 {
+        let pc = if start == NIL { f.start } else { start }
+        g.blocks.push(OptBlock { pc })
+        let r: Vec<u32> = []
+        for reg in 0u32..f.regs { r.push(opt_emit(mut g,0,OptNode { op:.Input, imm:reg })) }
+        let state = opt_save(mut g,func,pc,r)
+        let _ = opt_emit(mut g,0,OptNode { op:.Generic, rep:.Effect, state, imm:NIL })
+        g.blocks[0].out = move r
+        opt_order(mut g)
+        return move g
+    }
     let map = Vec.filled((f.end-f.start).to_u64(),NIL)
     g.blocks.push(OptBlock { pc:f.start })
     let pc = f.start
@@ -165,7 +178,10 @@ pub fn opt_build(rt: Runtime, func: u32, feedback: OptFeedback) -> OptGraph {
         pc = d.next
         if d.op == SWITCH { pc += (d.c+1)*2 }
     }
-    opt_edge(mut g,0,1,false)
+    let entry = if start == NIL { f.start } else { start }
+    if entry < f.start || entry >= f.end || map[entry-f.start] == NIL { return OptGraph { func, regs:f.regs } }
+    g.blocks[0].pc = entry
+    opt_edge(mut g,0,map[entry-f.start],false)
     for i in 1..g.blocks.len() {
         let b = i.to_u32()
         let d = decode_base(rt,g.blocks[b].pc)

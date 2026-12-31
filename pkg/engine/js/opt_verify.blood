@@ -80,13 +80,23 @@ pub fn opt_verify(g: OptGraph) -> bool {
                     if !opt_available(g,pos,v,p,NIL) || g.nodes[v].rep != n.rep { return false }
                 }
             }
-            if (opt_guard(n.op) || opt_barrier(n.op)) && n.state == NIL { return false }
+            if (opt_guard(n.op) || opt_barrier(n.op) || n.op is .Enter | .Return) && n.state == NIL { return false }
+            if opt_guard(n.op) && n.origin == NIL { return false }
+            if n.op is .Shape && (n.shape == NIL || n.shape == 0) { return false }
+            if n.op is .Phi && (b == 0 || g.blocks[b].pred.len() < 2) { return false }
+            if n.op is .Environment && !(g.nodes[n.x].op is .Callee) { return false }
+            if (n.op is .Slot | .WriteSlot | .Holder) && !(g.nodes[n.x].op is .Shape) { return false }
+            if (n.op is .Capacity | .Length | .Element | .WriteElement) && !(g.nodes[n.x].op is .Dense) { return false }
             let s = n.state
             while s != NIL {
                 if s >= g.states.len() || g.states[s].pc == NIL || g.states[s].func == NIL { return false }
                 let up = g.states[s].parent
                 if if up == NIL { g.states[s].func != g.func || g.states[s].regs.len() != g.regs }
                     else { up >= s || g.states[s].regs.len() < 5 } { return false }
+                if up != NIL {
+                    let len = g.states[up].regs.len()
+                    if g.states[up].dst >= len || g.states[up].args.to_u64()+2+g.states[up].argc.to_u64() > len { return false }
+                }
                 for v in g.states[s].regs {
                     if !opt_available(g,pos,v,b,pos[id]) || !(g.nodes[v].rep is .Tagged) { return false }
                 }
