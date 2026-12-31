@@ -171,3 +171,19 @@ test "SSA loop motion and range proofs remove checks" {
     } catch { Throw { .. } => false }
     assert ok
 }
+
+test "SSA midpoint signed remainder and unsigned shift" {
+    opt_pair("()=>{let x=1;for(let i=3;i>=-2;i--)x=i%2;return 1/x}",true)?
+    opt_pair("()=>{let x=1;for(let i=3;i>=-2;i--)x=i>>>0;return x}",true)?
+    opt_pair("()=>{let x=1;for(let i=4;i>=0;i--)x=7%i;return x}",true)?
+}
+
+test "SSA feedback widens only the failed function and site" {
+    let f = OptFeedback {}
+    opt_failed(mut f,7,30,.Checked,Value.int(2147483647),Value.int(1))
+    assert opt_observe(f,7,30).mode == 1
+    assert opt_observe(f,7,31).mode == 0 && opt_observe(f,6,30).mode == 0
+    opt_failed(mut f,7,30,.Number,TRUE,Value.int(1))
+    let obs = opt_observe(f,7,30)
+    assert obs.mode == 2 && obs.failures == 2 && obs.left == TRUE.bits
+}

@@ -185,14 +185,17 @@ pub fn opt_print(g: OptGraph) -> str {
             let n = g.nodes[i]
             if n.dead { continue }
             s.push("  v$i = ${n.op}:${n.rep} ${n.x} ${n.y} ${n.z} #${n.imm} bits=${n.bits}")
+            if n.rep is .I32 { s.push(" [${n.lo},${n.hi}]") }
+            if n.shape != NIL { s.push(" shape=${n.shape}") }
+            if n.callee != 0 { s.push(" callee=${n.callee}") }
             if n.op is .Phi { for p in g.blocks[b].pred { if g.blocks[p].rank != NIL { s.push(" B$p:v${g.blocks[p].out[n.imm]}") } } }
-            if n.state != NIL { s.push(" @${n.state}") }
+            if n.state != NIL { s.push(" @${n.state} from=${n.origin}") }
             s.push("\n")
         }
         s.push("  -> ${g.blocks[b].next} / ${g.blocks[b].taken}\n")
     }
     for i in 0..g.states.len() {
-        s.push("@$i f${g.states[i].func}:${g.states[i].pc} parent=${g.states[i].parent}")
+        s.push("@$i f${g.states[i].func}:${g.states[i].pc} parent=${g.states[i].parent} args=${g.states[i].args}+${g.states[i].argc} dst=${g.states[i].dst}")
         for r in g.states[i].regs { s.push(" v$r") }
         s.push("\n")
     }

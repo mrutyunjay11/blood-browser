@@ -18,7 +18,7 @@ priv fn opt_types(g: OptGraph, n: OptNode) -> bool {
         .Epoch | .Room | .Generic | .Call | .Enter => r is .Effect
         .Present => a is .Tagged && r is .Tagged
         .Bounds => a is .I32 && b is .I32 && r is .I32
-        .Checked => a is .I32 && b is .I32 && r is .I32 && n.imm <= 2
+        .Checked => a is .I32 && b is .I32 && r is .I32 && (n.imm <= 2 || n.imm == 4 || n.imm == 8)
         .Arithmetic => a == b && r == a && ((a is .I32 && (n.imm <= 2 || n.imm >= 6 && n.imm <= 11 && n.imm != 8)) ||
             (a is .F64 && n.imm <= 3))
         .Compare => a == b && (a is .I32 | .F64) && r is .Bool && n.imm >= 12 && n.imm <= 19
@@ -68,6 +68,11 @@ pub fn opt_verify(g: OptGraph) -> bool {
         }
     }
     for b in g.order {
+        if g.blocks[b].taken != NIL {
+            for v in g.blocks[b].out {
+                if !opt_available(g,pos,v,b,NIL) || !(g.nodes[v].rep is .Tagged) { return false }
+            }
+        }
         for id in g.blocks[b].code {
             let n = g.nodes[id]
             if n.dead { continue }

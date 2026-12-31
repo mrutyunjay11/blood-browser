@@ -20,7 +20,7 @@ priv fn opt_box(mut g: OptGraph, b: u32, x: u32) -> u32 {
 }
 
 priv fn opt_numeric(k: u32, mode: u8) -> bool {
-    mode < 2 && (k <= 3 || (mode == 0 && k >= 6 && k <= 11 && k != 8) || (k >= 12 && k <= 19))
+    mode < 2 && (k <= 3 || (mode == 0 && k >= 4 && k <= 11 && k != 5) || (k >= 12 && k <= 19))
 }
 
 /// Type guards produce an unboxed value. Keep the other operand on
@@ -31,7 +31,7 @@ priv fn opt_math(mut g: OptGraph, b: u32, state: u32, x: u32, y: u32, k: u32, mo
     let guard = if fp { OptOp.Number } else { OptOp.Int }
     let left = opt_emit(mut g,b,OptNode { op:guard, rep, x, y, state })
     let right = opt_emit(mut g,b,OptNode { op:guard, rep, x:y, y:x, state, reversed:true })
-    let check = !fp && k <= 2
+    let check = !fp && (k <= 2 || k == 4 || k == 8)
     opt_emit(mut g,b,OptNode {
         op:if k >= 12 { .Compare } else if check { .Checked } else { .Arithmetic }
         rep:if k >= 12 { .Bool } else { rep }

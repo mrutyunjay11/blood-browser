@@ -73,7 +73,7 @@ priv fn opt_fold(n: OptNode, a: OptNode, b: OptNode) -> OptNode {
         }
     }
     let out = n
-    if n.op is .Checked {
+    if n.op is .Checked && n.imm <= 2 {
         let low = a.lo + b.lo
         let high = a.hi + b.hi
         if n.imm == 1 { low = a.lo-b.hi; high = a.hi-b.lo }
